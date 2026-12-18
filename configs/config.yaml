@@ -1,0 +1,23 @@
+
+project:
+  name: "PERSEVEX"
+  version: "0.1.0"
+  random_seed: 42
+
+simulation:
+  n_samples: 10000
+  renewal_window_days: 30
+  contact_budget: 0.20
+
+economics:
+  renewal_margin: 1000.0
+  offer_cost: 100.0
+
+models:
+  test_size: 0.20
+  cross_fit_folds: 5
+  random_seed: 42
+
+overlap:
+  propensity_lower: 0.05
+  propensity_upper: 0.95
