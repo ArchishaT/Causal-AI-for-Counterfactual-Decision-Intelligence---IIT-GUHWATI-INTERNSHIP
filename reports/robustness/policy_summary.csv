@@ -1,0 +1,9 @@
+scenario,policy,mean_incremental_renewals,std_incremental_renewals,mean_net_value,mean_selection_rate,mean_review_rate
+standard,Causal allocation,96.41358956432308,3.1619608393335588,56413.589564323076,0.2,0.0
+standard,Historical propensity,51.0643965169849,2.069797722041698,11064.3965169849,0.2,0.0
+standard,No offers,0.0,0.0,0.0,0.0,0.0
+standard,Random allocation,47.11364936430898,2.65486350502881,7113.6493643089825,0.2,0.0
+weak_overlap,Causal allocation,98.0703645691935,1.9311608390635233,58070.364569193494,0.2,0.1306
+weak_overlap,Historical propensity,46.32757910264812,1.3967903170987335,6327.579102648119,0.2,0.1306
+weak_overlap,No offers,0.0,0.0,0.0,0.0,0.1306
+weak_overlap,Random allocation,44.55457031420828,2.8441552265512215,4554.570314208274,0.2,0.1306

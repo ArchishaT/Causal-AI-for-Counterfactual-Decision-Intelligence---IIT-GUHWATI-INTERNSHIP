@@ -8,15 +8,15 @@ from typing import Any, cast
 import numpy as np
 import pandas as pd
 
+from econml.dml import CausalForestDML
+
 from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestRegressor, RandomForestClassifier
 from sklearn.impute import SimpleImputer
+from sklearn.metrics import mean_absolute_error, mean_squared_error
+from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import mean_absolute_error, mean_squared_error
-
-from econml.dml import CausalForestDML
-from sklearn.ensemble import RandomForestRegressor, RandomForestClassifier
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -28,54 +28,35 @@ NUMERIC_FEATURES = [
     "late_payments_6m",
 ]
 
-CATEGORICAL_FEATURES = [
-    "plan_tier",
-    "payment_method",
-]
-
+CATEGORICAL_FEATURES = ["plan_tier", "payment_method"]
 FEATURES = NUMERIC_FEATURES + CATEGORICAL_FEATURES
-
-
-def preprocess_features(X):
-    numeric = Pipeline([
-        ("imputer", SimpleImputer(strategy="median")),
-        ("scaler", StandardScaler()),
-    ])
-
-    categorical = Pipeline([
-        ("imputer", SimpleImputer(strategy="most_frequent")),
-        ("onehot", OneHotEncoder(handle_unknown="ignore")),
-    ])
-
-    transformer = ColumnTransformer([
-        ("numeric", numeric, NUMERIC_FEATURES),
-        ("categorical", categorical, CATEGORICAL_FEATURES),
-    ])
-
-    return transformer.fit_transform(X)
 
 
 def run_causal_forest(
     scenario="standard",
     seed=42,
     test_size=0.20,
+    observed_data=None,
+    ground_truth_data=None,
+    export_path=None,
 ):
-    observed_path = (
-        ROOT / "data" / "raw" / f"{scenario}_observed_data.csv"
-    )
+    if observed_data is None:
+        observed = pd.read_csv(
+            ROOT / "data/raw" / f"{scenario}_observed_data.csv"
+        )
+    else:
+        observed = observed_data.copy()
 
-    truth_path = (
-        ROOT / "data" / "processed" / "evaluation_only"
-        / f"{scenario}_ground_truth.csv"
-    )
-
-    observed = pd.read_csv(observed_path)
-    truth = pd.read_csv(truth_path)
-
-    indices = np.arange(len(observed))
+    if ground_truth_data is None:
+        truth = pd.read_csv(
+            ROOT / "data/processed/evaluation_only"
+            / f"{scenario}_ground_truth.csv"
+        )
+    else:
+        truth = ground_truth_data.copy()
 
     train_idx, test_idx = train_test_split(
-        indices,
+        np.arange(len(observed)),
         test_size=test_size,
         random_state=seed,
         stratify=observed["treatment"],
@@ -84,7 +65,6 @@ def run_causal_forest(
     train = observed.iloc[train_idx]
     test = observed.iloc[test_idx]
 
-    # Fit preprocessing using training features only.
     transformer = ColumnTransformer([
         ("numeric", Pipeline([
             ("imputer", SimpleImputer(strategy="median")),
@@ -125,11 +105,7 @@ def run_causal_forest(
         n_jobs=-1,
     )
 
-    forest.fit(
-        Y_train,
-        T_train,
-        X=X_train,
-    )
+    forest.fit(Y_train, T_train, X=X_train)
 
     estimated_ite = forest.effect(X_test).reshape(-1)
 
@@ -138,7 +114,6 @@ def run_causal_forest(
         "estimated_ite": estimated_ite,
     })
 
-    # Join simulator truth only after fitting and prediction.
     evaluation = predictions.merge(
         truth[["subscriber_id", "true_ite"]],
         on="subscriber_id",
@@ -153,40 +128,46 @@ def run_causal_forest(
 
     correlation = np.corrcoef(estimated_ite, actual)[0, 1]
 
+    if not np.isfinite(correlation):
+        correlation = np.nan
+
     metrics = {
-        "estimated_ate": float(np.mean(estimated_ite)),
-        "true_ate": float(np.mean(actual)),
-        "ate_bias": float(np.mean(estimated_ite - actual)),
+        "estimated_ate": float(estimated_ite.mean()),
+        "true_ate": float(actual.mean()),
+        "ate_bias": float((estimated_ite - actual).mean()),
         "ite_mae": float(mean_absolute_error(actual, estimated_ite)),
-        "ite_rmse": float(np.sqrt(
-            mean_squared_error(actual, estimated_ite)
-        )),
+        "ite_rmse": float(np.sqrt(mean_squared_error(actual, estimated_ite))),
         "ite_correlation": float(correlation),
     }
 
-    output_dir = ROOT / "data" / "exports"
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if export_path is None:
+        export_path = (
+            ROOT / "data/exports"
+            / f"{scenario}_causal_forest_predictions.csv"
+        )
 
-    output_path = output_dir / (
-        f"{scenario}_causal_forest_predictions.csv"
-    )
+    export_path = Path(export_path)
+    export_path.parent.mkdir(parents=True, exist_ok=True)
+    predictions.to_csv(export_path, index=False)
 
-    predictions.to_csv(output_path, index=False)
+    print(f"\nCAUSAL FOREST: {scenario.upper()}")
+    print(f"Seed: {seed}")
 
-    print("\n" + "=" * 55)
-    print(f"CAUSAL FOREST: {scenario.upper()}")
-    print("=" * 55)
+    for name, value in metrics.items():
+        print(f"{name}: {value:.6f}")
 
-    for metric, value in metrics.items():
-        print(f"{metric}: {value:.6f}")
+    print(f"Exported: {export_path}")
 
-    print(f"\nPredictions exported to: {output_path}")
-
-    return metrics
+    return {
+        "metrics": metrics,
+        "predictions": predictions,
+        "evaluation": evaluation,
+    }
 
 
 def main():
     parser = argparse.ArgumentParser()
+
     parser.add_argument(
         "--scenario",
         choices=["standard", "weak_overlap", "all"],

@@ -3,6 +3,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import yaml
 
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
@@ -39,9 +40,7 @@ MODEL_FILES = {
 
 
 def load_test_data(scenario):
-    observed_path = (
-        ROOT / f"data/raw/{scenario}_observed_data.csv"
-    )
+    observed_path = ROOT / f"data/raw/{scenario}_observed_data.csv"
 
     observed = pd.read_csv(observed_path)
 
@@ -88,9 +87,13 @@ def estimate_propensity(train, test):
     )[:, 1]
 
 
-def evaluate_policy(name, selected_ids, evaluation_data,
-                    renewal_margin, offer_cost):
-
+def evaluate_policy(
+    name,
+    selected_ids,
+    evaluation_data,
+    renewal_margin,
+    offer_cost,
+):
     selected = evaluation_data[
         evaluation_data["subscriber_id"].isin(selected_ids)
     ]
@@ -111,6 +114,63 @@ def evaluate_policy(name, selected_ids, evaluation_data,
     }
 
 
+def build_decisions(test, selected_ids, model_name, scenario):
+    """
+    Construct subscriber-level decisions.
+
+    This function must never access ground-truth variables.
+    """
+
+    decisions = test.copy()
+
+    decisions["decision"] = "NO_OFFER"
+
+    decisions.loc[
+        decisions["overlap_status"] == "REVIEW",
+        "decision",
+    ] = "REVIEW"
+
+    decisions.loc[
+        decisions["subscriber_id"].isin(selected_ids),
+        "decision",
+    ] = "OFFER"
+
+    decisions["recommended_action"] = decisions["decision"]
+
+    decisions["decision_reason"] = np.select(
+        [
+            decisions["decision"] == "REVIEW",
+
+            decisions["decision"] == "OFFER",
+
+            (
+                (decisions["decision"] == "NO_OFFER")
+                & (decisions["estimated_incremental_value"] <= 0)
+            ),
+
+            (
+                (decisions["decision"] == "NO_OFFER")
+                & (decisions["estimated_incremental_value"] > 0)
+            ),
+        ],
+        [
+            "Estimated propensity is outside the supported overlap range; human review required.",
+
+            "Positive expected incremental value, supported propensity overlap, and selected within contact budget.",
+
+            "Estimated incremental value is non-positive after accounting for offer cost.",
+
+            "Positive expected value, but subscriber was not selected because the contact budget was exhausted or higher-value candidates were prioritized.",
+        ],
+        default="No automatic recommendation; manual review required.",
+    )
+
+    decisions["model_name"] = model_name
+    decisions["scenario"] = scenario
+
+    return decisions
+
+
 def run_policy(scenario):
     if scenario not in MODEL_FILES:
         raise ValueError(
@@ -119,10 +179,11 @@ def run_policy(scenario):
 
     model_name, prediction_path = MODEL_FILES[scenario]
 
-    config = pd.read_csv  # Placeholder removed below
-    import yaml
-
-    with open(ROOT / "configs/config.yaml", "r", encoding="utf-8") as file:
+    with open(
+        ROOT / "configs/config.yaml",
+        "r",
+        encoding="utf-8",
+    ) as file:
         settings = yaml.safe_load(file)
 
     renewal_margin = float(settings["economics"]["renewal_margin"])
@@ -132,9 +193,26 @@ def run_policy(scenario):
     lower = float(settings["overlap"]["propensity_lower"])
     upper = float(settings["overlap"]["propensity_upper"])
 
+    if not 0 <= budget_fraction <= 1:
+        raise ValueError("Contact budget must be between 0 and 1.")
+
+    if not 0 <= lower < upper <= 1:
+        raise ValueError("Invalid propensity overlap bounds.")
+
     train, test = load_test_data(scenario)
 
+    if not prediction_path.exists():
+        raise FileNotFoundError(
+            f"Prediction file not found: {prediction_path}"
+        )
+
     predictions = pd.read_csv(prediction_path)
+
+    if "subscriber_id" not in predictions.columns:
+        raise ValueError("Prediction file must contain subscriber_id.")
+
+    if predictions["subscriber_id"].duplicated().any():
+        raise ValueError("Duplicate subscriber IDs in prediction file.")
 
     if "estimated_ite" not in predictions.columns:
         if {
@@ -151,23 +229,34 @@ def run_policy(scenario):
                 "or both estimated_mu_0 and estimated_mu_1."
             )
 
+    if not np.isfinite(predictions["estimated_ite"]).all():
+        raise ValueError("Predictions contain invalid estimated ITE values.")
+
+    # Merge ONLY subscriber ID and estimated ITE.
+    # Other prediction columns, including any accidental truth columns,
+    # are deliberately excluded.
     test = test.merge(
         predictions[["subscriber_id", "estimated_ite"]],
         on="subscriber_id",
-        how="inner",
+        how="left",
         validate="one_to_one",
+        indicator=True,
     )
+
+    if (test["_merge"] != "both").any():
+        raise ValueError(
+            "Some held-out subscribers have no matching predictions."
+        )
+
+    test = test.drop(columns="_merge")
 
     if len(test) != len(predictions):
         raise ValueError(
             "Prediction rows and held-out test subscribers do not match."
         )
 
-    # Estimate propensity using training data only.
-    test["estimated_propensity"] = estimate_propensity(
-        train,
-        test,
-    )
+    # Propensity estimation uses training data only.
+    test["estimated_propensity"] = estimate_propensity(train, test)
 
     test["overlap_status"] = np.where(
         (test["estimated_propensity"] < lower)
@@ -182,7 +271,7 @@ def run_policy(scenario):
 
     budget_count = int(np.floor(len(test) * budget_fraction))
 
-    # Automatic offers: positive expected value and supported overlap.
+    # Only positive-value subscribers with supported overlap qualify.
     candidates = test[
         (test["estimated_incremental_value"] > 0)
         & (test["overlap_status"] == "SUPPORTED")
@@ -196,25 +285,24 @@ def run_policy(scenario):
     )
 
     # Construct decisions without accessing ground truth.
-    test["decision"] = "NO_OFFER"
-
-    test.loc[
-        test["overlap_status"] == "REVIEW",
-        "decision",
-    ] = "REVIEW"
-
-    test.loc[
-        test["subscriber_id"].isin(selected_ids),
-        "decision",
-    ] = "OFFER"
+    decisions = build_decisions(
+        test,
+        selected_ids,
+        model_name,
+        scenario,
+    )
 
     export_columns = [
         "subscriber_id",
-        "decision",
         "estimated_ite",
         "estimated_incremental_value",
+        "recommended_action",
+        "decision_reason",
+        "decision",
         "estimated_propensity",
         "overlap_status",
+        "model_name",
+        "scenario",
     ]
 
     export_dir = ROOT / "data/exports"
@@ -224,7 +312,10 @@ def run_policy(scenario):
         export_dir / f"{scenario}_retention_decisions.csv"
     )
 
-    test[export_columns].to_csv(decision_path, index=False)
+    decisions[export_columns].to_csv(
+        decision_path,
+        index=False,
+    )
 
     # --------------------------------------------------
     # EVALUATION ONLY: ground truth is joined AFTER decisions.
@@ -237,7 +328,7 @@ def run_policy(scenario):
 
     ground_truth = pd.read_csv(ground_truth_path)
 
-    evaluation_data = test.merge(
+    evaluation_data = decisions.merge(
         ground_truth[
             ["subscriber_id", "mu_0", "mu_1", "true_ite"]
         ],
@@ -245,6 +336,11 @@ def run_policy(scenario):
         how="inner",
         validate="one_to_one",
     )
+
+    if len(evaluation_data) != len(decisions):
+        raise ValueError(
+            "Ground-truth evaluation data does not match decision records."
+        )
 
     # Random baseline with the same contact budget.
     rng = np.random.default_rng(42)
@@ -255,8 +351,7 @@ def run_policy(scenario):
         replace=False,
     ).tolist()
 
-    # Historical-policy baseline: prioritize subscribers
-    # most likely to have received an offer historically.
+    # Historical assignment-tendency benchmark.
     historical_ids = (
         evaluation_data.nlargest(
             budget_count,
@@ -273,7 +368,7 @@ def run_policy(scenario):
             offer_cost,
         ),
         evaluate_policy(
-            "Random 20% allocation",
+            "Random allocation",
             random_ids,
             evaluation_data,
             renewal_margin,
@@ -308,12 +403,13 @@ def run_policy(scenario):
     print("=" * 55)
 
     print(f"Selected model: {model_name}")
-    print(f"Test subscribers: {len(test):,}")
+    print(f"Test subscribers: {len(decisions):,}")
     print(f"Maximum contact budget: {budget_count:,}")
     print(f"Automatically selected: {len(selected_ids):,}")
+
     print(
         "Flagged for review: "
-        f"{(test['decision'] == 'REVIEW').sum():,}"
+        f"{(decisions['recommended_action'] == 'REVIEW').sum():,}"
     )
 
     print("\nPOLICY EVALUATION")
@@ -327,6 +423,7 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser()
+
     parser.add_argument(
         "--scenario",
         choices=["standard", "weak_overlap", "all"],
@@ -343,4 +440,3 @@ if __name__ == "__main__":
 
     for scenario in scenarios:
         run_policy(scenario)
-
