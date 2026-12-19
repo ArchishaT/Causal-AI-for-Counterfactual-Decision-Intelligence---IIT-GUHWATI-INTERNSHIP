@@ -368,7 +368,7 @@ def run_policy(scenario):
             offer_cost,
         ),
         evaluate_policy(
-            "Random allocation",
+            "Random 20% allocation",
             random_ids,
             evaluation_data,
             renewal_margin,
