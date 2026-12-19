@@ -58,3 +58,6 @@ for scenario in SCENARIOS:
         f"Numerically clipped: "
         f"{result['clipped_fraction']:.2%}"
     )
+    from persevex.diagnostics import diagnose_aipw
+
+    diagnose_aipw(result, data["treatment"])

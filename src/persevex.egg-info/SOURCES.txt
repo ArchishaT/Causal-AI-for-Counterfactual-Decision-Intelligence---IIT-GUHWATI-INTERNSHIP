@@ -1,0 +1,13 @@
+README.md
+pyproject.toml
+src/persevex/__init__.py
+src/persevex/data_generator.py
+src/persevex/run_aipw.py
+src/persevex/validate_data.py
+src/persevex.egg-info/PKG-INFO
+src/persevex.egg-info/SOURCES.txt
+src/persevex.egg-info/dependency_links.txt
+src/persevex.egg-info/requires.txt
+src/persevex.egg-info/top_level.txt
+src/persevex/estimators/__init__.py
+src/persevex/estimators/aipw.py
